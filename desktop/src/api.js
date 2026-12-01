@@ -17,9 +17,9 @@ export async function apiFetch(url, options = {}) {
   }
 }
 
-export async function saveTextFile(filename, content) {
+export async function saveBinaryFile(filename, bytes) {
   try {
-    await invoke("save_text_file", { filename, content });
+    await invoke("save_binary_file", { filename, data: Array.from(bytes) });
   } catch (err) {
     alert("Fehler beim Speichern: " + err);
   }

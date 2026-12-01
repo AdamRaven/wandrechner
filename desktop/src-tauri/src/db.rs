@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS wall (
 CREATE TABLE IF NOT EXISTS window (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, manual_area REAL, width REAL NOT NULL,
   height REAL NOT NULL, count INTEGER NOT NULL DEFAULT 1,
+  type TEXT NOT NULL DEFAULT 'standard', width2 REAL, height2 REAL,
   page_id TEXT NOT NULL REFERENCES page(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS extra (
@@ -35,7 +36,26 @@ CREATE TABLE IF NOT EXISTS extra (
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
     Ok(conn)
+}
+
+/// Adds columns introduced after the first release to existing databases.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('window')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for (col, def) in [
+        ("type", "TEXT NOT NULL DEFAULT 'standard'"),
+        ("width2", "REAL"),
+        ("height2", "REAL"),
+    ] {
+        if !cols.iter().any(|c| c == col) {
+            conn.execute_batch(&format!("ALTER TABLE window ADD COLUMN {col} {def}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn new_id() -> String {
@@ -156,6 +176,8 @@ fn window_json(r: &Row) -> rusqlite::Result<Value> {
         "manualArea": r.get::<_, Option<f64>>(2)?,
         "width": r.get::<_, f64>(3)?, "height": r.get::<_, f64>(4)?,
         "count": r.get::<_, i64>(5)?, "pageId": r.get::<_, String>(6)?,
+        "type": r.get::<_, String>(7)?,
+        "width2": r.get::<_, Option<f64>>(8)?, "height2": r.get::<_, Option<f64>>(9)?,
     }))
 }
 fn extra_json(r: &Row) -> rusqlite::Result<Value> {
@@ -171,7 +193,7 @@ fn extra_json(r: &Row) -> rusqlite::Result<Value> {
 const PROJECT_COLS: &str = "id, name, date, created_at";
 const PAGE_COLS: &str = r#"id, name, "order", project_id"#;
 const WALL_COLS: &str = "id, name, width, height, count, page_id";
-const WINDOW_COLS: &str = "id, name, manual_area, width, height, count, page_id";
+const WINDOW_COLS: &str = "id, name, manual_area, width, height, count, page_id, type, width2, height2";
 const EXTRA_COLS: &str = "id, name, type, width, height, height2, count, page_id";
 
 fn get_one(
@@ -322,7 +344,7 @@ pub fn route(conn: &Connection, method: &str, path: &str, b: &Value) -> Res {
                 }
                 "windows" => {
                     conn.execute(
-                        "INSERT INTO window (id, name, manual_area, width, height, count, page_id) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        "INSERT INTO window (id, name, manual_area, width, height, count, page_id, type, width2, height2) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![
                             id,
                             str_or(&b["name"], "Fenster"),
@@ -330,7 +352,10 @@ pub fn route(conn: &Connection, method: &str, path: &str, b: &Value) -> Res {
                             js_float(&b["width"]).unwrap_or(0.0),
                             js_float(&b["height"]).unwrap_or(0.0),
                             js_count(&b["count"]),
-                            pid
+                            pid,
+                            str_or(&b["type"], "standard"),
+                            opt_float(&b["width2"]),
+                            opt_float(&b["height2"])
                         ],
                     )?;
                     Ok((201, get_one(conn, "window", WINDOW_COLS, &id, window_json)?.unwrap()))
@@ -377,13 +402,16 @@ pub fn route(conn: &Connection, method: &str, path: &str, b: &Value) -> Res {
         // /api/windows/:id
         ("PUT", ["api", "windows", id]) => {
             let n = conn.execute(
-                "UPDATE window SET name = COALESCE(?1, name), manual_area = ?2, width = ?3, height = ?4, count = ?5 WHERE id = ?6",
+                "UPDATE window SET name = COALESCE(?1, name), manual_area = ?2, width = ?3, height = ?4, count = ?5, type = ?6, width2 = ?7, height2 = ?8 WHERE id = ?9",
                 params![
                     b["name"].as_str(),
                     manual_area(&b["manualArea"]),
                     js_float(&b["width"]).unwrap_or(0.0),
                     js_float(&b["height"]).unwrap_or(0.0),
                     js_count(&b["count"]),
+                    str_or(&b["type"], "standard"),
+                    opt_float(&b["width2"]),
+                    opt_float(&b["height2"]),
                     id
                 ],
             )?;
@@ -434,6 +462,30 @@ mod tests {
     }
 
     #[test]
+    fn balkon_window_and_migration() {
+        let c = Connection::open_in_memory().unwrap();
+        // simulate a database from the first release (no type/width2/height2)
+        c.execute_batch(&SCHEMA.replace(
+            "  type TEXT NOT NULL DEFAULT 'standard', width2 REAL, height2 REAL,\n",
+            "",
+        ))
+        .unwrap();
+        migrate(&c).unwrap();
+        migrate(&c).unwrap(); // idempotent
+        let (_, p) = route(&c, "POST", "/api/projects", &json!({"name": "B", "date": "2026-12-01"})).unwrap();
+        let (_, page) = route(&c, "POST", &format!("/api/projects/{}/pages", p["id"].as_str().unwrap()), &json!({"name": "EG"})).unwrap();
+        let pid = page["id"].as_str().unwrap();
+        let (s, w) = route(&c, "POST", &format!("/api/pages/{pid}/windows"), &json!({"name": "Balkon", "type": "balkon", "width": 3, "height": 2.4, "width2": 1, "height2": 1.4, "count": 1})).unwrap();
+        assert_eq!(s, 201);
+        assert_eq!(w["type"], "balkon");
+        assert_eq!(w["height2"].as_f64(), Some(1.4));
+        let wid = w["id"].as_str().unwrap();
+        let (_, w) = route(&c, "PUT", &format!("/api/windows/{wid}"), &json!({"name": "Balkon", "type": "balkon", "width": 3, "height": 2.4, "width2": null, "height2": 1.4, "count": 2})).unwrap();
+        assert_eq!(w["width2"], Value::Null);
+        assert_eq!(w["count"], 2);
+    }
+
+    #[test]
     fn js_parsing() {
         assert_eq!(js_float(&json!("2.5m")), Some(2.5));
         assert_eq!(js_float(&json!("")), None);
@@ -469,6 +521,7 @@ mod tests {
         let pg = &full["pages"][0];
         assert_eq!(pg["walls"].as_array().unwrap().len(), 1);
         assert_eq!(pg["windows"][0]["manualArea"], Value::Null);
+        assert_eq!(pg["windows"][0]["type"], "standard");
         assert_eq!(pg["extras"][0]["height2"], Value::Null);
 
         route(&c, "DELETE", &format!("/api/projects/{pid}"), &Value::Null).unwrap();

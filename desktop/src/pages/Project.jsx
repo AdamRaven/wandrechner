@@ -1,6 +1,14 @@
 import { useRouter, useParams, useSession } from "../router";
-import { apiFetch as fetch, saveTextFile } from "../api";
+import { apiFetch as fetch, saveBinaryFile } from "../api";
+import { buildProjectPdf } from "../pdfExport";
 import { useEffect, useState, useCallback } from "react";
+import ImageImport from "../components/ImageImport";
+
+const LEIBUNG_TYPES = [
+  { type: "leibung", title: "Leibungen unter 2,5 m²", short: "Leibungen < 2,5 m²", exportTitle: "LEIBUNGEN UNTER 2,5 m²" },
+  { type: "leibung_gross", title: "Leibungen über 2,5 m²", short: "Leibungen > 2,5 m²", exportTitle: "LEIBUNGEN UEBER 2,5 m²" },
+];
+const leibungType = (extra) => (extra.type === "leibung_gross" ? "leibung_gross" : "leibung");
 
 export default function ProjectPage() {
   const { data: session, status } = useSession();
@@ -91,14 +99,18 @@ export default function ProjectPage() {
   };
 
   // --- Window CRUD ---
-  const addWindow = async () => {
+  const addWindow = async (type = "standard") => {
+    const isBalkon = type === "balkon";
     await fetch(`/api/pages/${activePage}/windows`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: "Neues Fenster",
+        name: isBalkon ? "Balkonfenster" : "Neues Fenster",
+        type,
         width: 0,
         height: 0,
+        width2: null,
+        height2: null,
         count: 1,
       }),
     });
@@ -108,8 +120,8 @@ export default function ProjectPage() {
   const updateWindow = async (windowId, field, value) => {
     const win = currentPage.windows.find((w) => w.id === windowId);
     const updated = { ...win, [field]: value };
-    if (field === "manualArea") {
-      updated.manualArea = value === "" || value == null ? null : value;
+    if (["manualArea", "width2", "height2"].includes(field)) {
+      updated[field] = value === "" || value == null ? null : value;
     }
     await fetch(`/api/windows/${windowId}`, {
       method: "PUT",
@@ -125,13 +137,12 @@ export default function ProjectPage() {
   };
 
   // --- Extra CRUD ---
-  const addExtra = async (type = "standard") => {
-    const isLeibung = type === "leibung";
+  const addExtra = async (type) => {
     await fetch(`/api/pages/${activePage}/extras`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: isLeibung ? "Fensterleibung" : "Neuer Eintrag",
+        name: "Fensterleibung",
         type,
         width: null,
         height: null,
@@ -163,30 +174,34 @@ export default function ProjectPage() {
   };
 
   // --- Calculation Logic ---
+  // Leibung in laufenden Metern: (Höhe + Breite + Höhe 2) × Anzahl.
+  // Ist Höhe 2 leer, wird Höhe verwendet.
   const calcExtraArea = (extra) => {
     const w = extra.width || 0;
     const h = extra.height || 0;
-    const h2 = extra.height2 || 0;
-    // Fensterleibung: (höhe + breite + höhe2) × anzahl
-    if (extra.type === "leibung") {
-      if (h && w && h2) return (h + w + h2) * extra.count;
-      if (h && w) return (h + w + h) * extra.count;
-      return 0;
-    }
-    if (w && h && h2) return w * (h + h2) * extra.count;
-    if (w && h) return w * h * extra.count;
-    if (w) return w * extra.count;
-    return 0;
+    const h2 = extra.height2 || h;
+    if (!w || !h) return 0;
+    return (h + w + h2) * extra.count;
   };
+  const extrasOf = (page, type) => page.extras.filter((e) => leibungType(e) === type);
+  const getTotalLeibung = (page, type) =>
+    extrasOf(page, type).reduce((sum, e) => sum + calcExtraArea(e), 0);
+  const getProjectLeibung = (type) =>
+    project?.pages?.reduce((sum, page) => sum + getTotalLeibung(page, type), 0) || 0;
   const calcWallArea = (wall) => wall.width * wall.height * wall.count;
 
-  const calcWindowArea = (win) => {
-    // If manual m² is set, use it directly × count
-    if (win.manualArea != null && win.manualArea > 0) {
-      if (win.manualArea <= 2.5) return 0;
-      return win.manualArea * win.count;
+  // Fläche EINES Fensters. Balkonfenster: Breite × Höhe − Breite 2 × Höhe 2.
+  const windowSingleArea = (win) => {
+    if (win.type === "balkon") {
+      const cut = (win.width2 || 0) * (win.height2 || 0);
+      return Math.max(0, win.width * win.height - cut);
     }
-    const singleArea = win.width * win.height;
+    if (win.manualArea != null && win.manualArea > 0) return win.manualArea;
+    return win.width * win.height;
+  };
+
+  const calcWindowArea = (win) => {
+    const singleArea = windowSingleArea(win);
     // If a single window is <= 2.5 sqm, no deduction needed
     if (singleArea <= 2.5) return 0;
     // If > 2.5 sqm, the full area must be deducted
@@ -196,6 +211,12 @@ export default function ProjectPage() {
   const getTotalWallArea = (page) =>
     page.walls.reduce((sum, w) => sum + calcWallArea(w), 0);
 
+  const windowsOf = (page, type) =>
+    page.windows.filter((w) => (type === "balkon") === (w.type === "balkon"));
+  const getWindowDeduction = (page, type) =>
+    windowsOf(page, type).reduce((sum, w) => sum + calcWindowArea(w), 0);
+
+  // Fenster + Balkonfenster zusammen
   const getTotalWindowDeduction = (page) =>
     page.windows.reduce((sum, w) => sum + calcWindowArea(w), 0);
 
@@ -205,74 +226,19 @@ export default function ProjectPage() {
   const getProjectTotal = () =>
     project?.pages?.reduce((sum, page) => sum + getPageTotal(page), 0) || 0;
 
-  // --- Text Export ---
-  const exportText = () => {
-    const pad = (str, len) => String(str).padEnd(len);
-    const padR = (str, len) => String(str).padStart(len);
-    const line = "=".repeat(60);
-    const dash = "-".repeat(60);
-
-    let text = "";
-    text += line + "\n";
-    text += "  WANDRECHNER PRO - Berechnung\n";
-    text += line + "\n";
-    text += `Projekt:  ${project.name}\n`;
-    text += `Datum:    ${new Date(project.date).toLocaleDateString("de-DE")}\n`;
-    text += line + "\n\n";
-
-    project.pages.forEach((page) => {
-      text += dash + "\n";
-      text += `  Seite: ${page.name}\n`;
-      text += dash + "\n\n";
-
-      if (page.walls.length > 0) {
-        text += "  WAENDE\n";
-        text += "  " + pad("Name", 20) + pad("Breite", 10) + pad("Hoehe", 10) + pad("Anz.", 8) + padR("m²", 10) + "\n";
-        text += "  " + "-".repeat(58) + "\n";
-        page.walls.forEach((w) => {
-          text += "  " + pad(w.name, 20) + pad(w.width.toFixed(2), 10) + pad(w.height.toFixed(2), 10) + pad(w.count, 8) + padR(calcWallArea(w).toFixed(2), 10) + "\n";
-        });
-        text += "  " + "-".repeat(58) + "\n";
-        text += "  " + pad("", 38) + "Gesamt: " + padR(getTotalWallArea(page).toFixed(2) + " m²", 12) + "\n\n";
-      }
-
-      if (page.windows.length > 0) {
-        text += "  FENSTER\n";
-        text += "  " + pad("Name", 20) + pad("m²(man)", 10) + pad("Breite", 10) + pad("Hoehe", 10) + pad("Anz.", 8) + padR("Abzug m²", 10) + "\n";
-        text += "  " + "-".repeat(68) + "\n";
-        page.windows.forEach((w) => {
-          const hasManual = w.manualArea != null && w.manualArea > 0;
-          const singleArea = hasManual ? w.manualArea : w.width * w.height;
-          const deduction = calcWindowArea(w);
-          const display = singleArea <= 2.5 ? "0.00 (<=2.5)" : deduction.toFixed(2);
-          const manualDisplay = hasManual ? w.manualArea.toFixed(2) : "";
-          text += "  " + pad(w.name, 20) + pad(manualDisplay, 10) + pad(w.width.toFixed(2), 10) + pad(w.height.toFixed(2), 10) + pad(w.count, 8) + padR(display, 10) + "\n";
-        });
-        text += "  " + "-".repeat(58) + "\n";
-        text += "  " + pad("", 38) + "Abzug:  " + padR(getTotalWindowDeduction(page).toFixed(2) + " m²", 12) + "\n";
-        text += "  (Fenster <= 2.5 m² pro Stueck = kein Abzug)\n\n";
-      }
-
-      if (page.extras.length > 0) {
-        text += "  EXTRAS (nur Info)\n";
-        text += "  " + pad("Name", 20) + pad("Typ", 10) + pad("Breite", 10) + pad("Hoehe", 10) + pad("Hoehe 2", 10) + pad("Anz.", 8) + padR("m²", 10) + "\n";
-        text += "  " + "-".repeat(78) + "\n";
-        page.extras.forEach((e) => {
-          const area = calcExtraArea(e);
-          const typ = e.type === "leibung" ? "Leibung" : "";
-          text += "  " + pad(e.name, 20) + pad(typ, 10) + pad(e.width != null ? e.width.toFixed(2) : "—", 10) + pad(e.height != null ? e.height.toFixed(2) : "—", 10) + pad(e.height2 != null ? e.height2.toFixed(2) : "—", 10) + pad(e.count, 8) + padR(area > 0 ? area.toFixed(2) : "—", 10) + "\n";
-        });
-        text += "\n";
-      }
-
-      text += `  >> Seite "${page.name}" Gesamt: ${getPageTotal(page).toFixed(2)} m²\n\n`;
-    });
-
-    text += line + "\n";
-    text += `  GESAMTFLAECHE:  ${getProjectTotal().toFixed(2)} m²\n`;
-    text += line + "\n";
-
-    saveTextFile(`${project.name.replace(/\s+/g, "_")}_Berechnung.txt`, text);
+  // --- PDF Export ---
+  const exportPdf = () => {
+    const doc = buildProjectPdf(
+      project,
+      {
+        calcWallArea, calcWindowArea, windowSingleArea, calcExtraArea,
+        getTotalWallArea, getTotalWindowDeduction, getWindowDeduction, windowsOf,
+        getPageTotal, getProjectTotal, extrasOf, getTotalLeibung, getProjectLeibung,
+      },
+      LEIBUNG_TYPES
+    );
+    const filename = `${project.name.replace(/[\\/:*?"<>|]+/g, "").replace(/\s+/g, "_")}_Flaechenberechnung.pdf`;
+    saveBinaryFile(filename, new Uint8Array(doc.output("arraybuffer")));
   };
 
   if (status === "loading" || loading) {
@@ -326,7 +292,7 @@ export default function ProjectPage() {
           </div>
 
           <button
-            onClick={exportText}
+            onClick={exportPdf}
             className="flex items-center gap-2 px-4 py-2 bg-green-600 hover:bg-green-700 text-white text-sm font-medium rounded-xl transition cursor-pointer"
           >
             <svg
@@ -342,7 +308,7 @@ export default function ProjectPage() {
                 d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
               />
             </svg>
-            <span className="hidden sm:inline">Export</span>
+            <span className="hidden sm:inline">PDF Export</span>
           </button>
         </div>
       </header>
@@ -475,6 +441,8 @@ export default function ProjectPage() {
                     </svg>
                     Wände
                   </h3>
+                  <div className="flex items-center gap-1">
+                  <ImageImport kind="walls" pageId={activePage} onDone={fetchProject} />
                   <button
                     onClick={addWall}
                     className="flex items-center gap-1 px-3 py-1.5 text-sm text-blue-600 hover:bg-blue-50 rounded-lg transition cursor-pointer"
@@ -494,6 +462,7 @@ export default function ProjectPage() {
                     </svg>
                     Wand hinzufügen
                   </button>
+                  </div>
                 </div>
 
                 <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
@@ -646,8 +615,10 @@ export default function ProjectPage() {
                     </svg>
                     Fenster
                   </h3>
+                  <div className="flex items-center gap-1">
+                  <ImageImport kind="windows" pageId={activePage} onDone={fetchProject} />
                   <button
-                    onClick={addWindow}
+                    onClick={() => addWindow("standard")}
                     className="flex items-center gap-1 px-3 py-1.5 text-sm text-amber-600 hover:bg-amber-50 rounded-lg transition cursor-pointer"
                   >
                     <svg
@@ -665,6 +636,7 @@ export default function ProjectPage() {
                     </svg>
                     Fenster hinzufügen
                   </button>
+                  </div>
                 </div>
 
                 <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
@@ -694,7 +666,7 @@ export default function ProjectPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {currentPage.windows.map((win) => {
+                        {windowsOf(currentPage, "standard").map((win) => {
                           const hasManual = win.manualArea != null && win.manualArea > 0;
                           const singleArea = hasManual ? win.manualArea : win.width * win.height;
                           const deduction = calcWindowArea(win);
@@ -818,7 +790,7 @@ export default function ProjectPage() {
                             </tr>
                           );
                         })}
-                        {currentPage.windows.length === 0 && (
+                        {windowsOf(currentPage, "standard").length === 0 && (
                           <tr>
                             <td
                               colSpan={7}
@@ -829,7 +801,7 @@ export default function ProjectPage() {
                           </tr>
                         )}
                       </tbody>
-                      {currentPage.windows.length > 0 && (
+                      {windowsOf(currentPage, "standard").length > 0 && (
                         <tfoot>
                           <tr className="bg-amber-50 border-t border-amber-100">
                             <td
@@ -840,7 +812,7 @@ export default function ProjectPage() {
                             </td>
                             <td className="px-4 py-3 text-right font-bold text-amber-700">
                               -
-                              {getTotalWindowDeduction(currentPage).toFixed(2)}{" "}
+                              {getWindowDeduction(currentPage, "standard").toFixed(2)}{" "}
                               m²
                             </td>
                             <td></td>
@@ -861,12 +833,250 @@ export default function ProjectPage() {
                 </div>
               </section>
 
-              {/* Extras Section */}
+              {/* Balkonfenster Section */}
               <section>
                 <div className="flex items-center justify-between mb-3">
                   <h3 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
                     <svg
-                      className="w-5 h-5 text-violet-500"
+                      className="w-5 h-5 text-cyan-500"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={2}
+                        d="M4 4h7v16H4zM13 4h7v9h-7zM4 12h7M15.5 8.5h2"
+                      />
+                    </svg>
+                    Balkonfenster
+                  </h3>
+                  <div className="flex items-center gap-1">
+                  <ImageImport kind="balkon" pageId={activePage} onDone={fetchProject} />
+                  <button
+                    onClick={() => addWindow("balkon")}
+                    className="flex items-center gap-1 px-3 py-1.5 text-sm text-cyan-600 hover:bg-cyan-50 rounded-lg transition cursor-pointer"
+                  >
+                    <svg
+                      className="w-4 h-4"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={2}
+                        d="M12 4v16m8-8H4"
+                      />
+                    </svg>
+                    Balkonfenster hinzufügen
+                  </button>
+                  </div>
+                </div>
+
+                <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="bg-gray-50 border-b border-gray-200">
+                          <th className="text-left px-4 py-3 font-medium text-gray-500 min-w-[140px]">
+                            Name
+                          </th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-500 min-w-[100px]">
+                            Breite (m)
+                          </th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-500 min-w-[100px]">
+                            Höhe (m)
+                          </th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-500 min-w-[110px]">
+                            − Breite 2 (m)
+                          </th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-500 min-w-[110px]">
+                            − Höhe 2 (m)
+                          </th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-500 min-w-[80px]">
+                            Anzahl
+                          </th>
+                          <th className="text-right px-4 py-3 font-medium text-gray-500 min-w-[120px]">
+                            Abzug m²
+                          </th>
+                          <th className="px-4 py-3 w-10"></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {windowsOf(currentPage, "balkon").map((win) => {
+                          const singleArea = windowSingleArea(win);
+                          const deduction = calcWindowArea(win);
+                          return (
+                            <tr
+                              key={win.id}
+                              className="border-b border-gray-100 hover:bg-gray-50"
+                            >
+                              <td className="px-4 py-2">
+                                <input
+                                  type="text"
+                                  defaultValue={win.name}
+                                  onBlur={(e) =>
+                                    updateWindow(win.id, "name", e.target.value)
+                                  }
+                                  className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-cyan-400 focus:ring-1 focus:ring-cyan-200 outline-none transition"
+                                />
+                              </td>
+                              <td className="px-4 py-2">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  defaultValue={win.width ?? ""}
+                                  onBlur={(e) =>
+                                    updateWindow(win.id, "width", e.target.value)
+                                  }
+                                  placeholder=""
+                                  className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-cyan-400 focus:ring-1 focus:ring-cyan-200 outline-none transition"
+                                />
+                              </td>
+                              <td className="px-4 py-2">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  defaultValue={win.height ?? ""}
+                                  onBlur={(e) =>
+                                    updateWindow(win.id, "height", e.target.value)
+                                  }
+                                  placeholder=""
+                                  className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-cyan-400 focus:ring-1 focus:ring-cyan-200 outline-none transition"
+                                />
+                              </td>
+                              <td className="px-4 py-2">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  defaultValue={win.width2 ?? ""}
+                                  onBlur={(e) =>
+                                    updateWindow(win.id, "width2", e.target.value)
+                                  }
+                                  placeholder="—"
+                                  className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-cyan-400 focus:ring-1 focus:ring-cyan-200 outline-none transition"
+                                />
+                              </td>
+                              <td className="px-4 py-2">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  defaultValue={win.height2 ?? ""}
+                                  onBlur={(e) =>
+                                    updateWindow(win.id, "height2", e.target.value)
+                                  }
+                                  placeholder="—"
+                                  className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-cyan-400 focus:ring-1 focus:ring-cyan-200 outline-none transition"
+                                />
+                              </td>
+                              <td className="px-4 py-2">
+                                <input
+                                  type="number"
+                                  min="1"
+                                  defaultValue={win.count}
+                                  onBlur={(e) =>
+                                    updateWindow(win.id, "count", e.target.value)
+                                  }
+                                  className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-cyan-400 focus:ring-1 focus:ring-cyan-200 outline-none transition"
+                                />
+                              </td>
+                              <td className="px-4 py-2 text-right">
+                                {singleArea <= 2.5 ? (
+                                  <span className="text-green-600 font-medium">
+                                    0.00
+                                    <span className="text-xs text-gray-400 block">
+                                      ≤ 2.5 m²
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="text-red-600 font-medium">
+                                    -{deduction.toFixed(2)}
+                                    <span className="text-xs text-gray-400 block">
+                                      {singleArea.toFixed(2)} m²/Stk.
+                                    </span>
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-4 py-2">
+                                <button
+                                  onClick={() => deleteWindow(win.id)}
+                                  className="p-1 text-gray-400 hover:text-red-500 transition cursor-pointer"
+                                >
+                                  <svg
+                                    className="w-4 h-4"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    viewBox="0 0 24 24"
+                                  >
+                                    <path
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                      strokeWidth={2}
+                                      d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
+                                    />
+                                  </svg>
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {windowsOf(currentPage, "balkon").length === 0 && (
+                          <tr>
+                            <td
+                              colSpan={8}
+                              className="px-4 py-8 text-center text-gray-400"
+                            >
+                              Noch keine Balkonfenster hinzugefügt
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                      {windowsOf(currentPage, "balkon").length > 0 && (
+                        <tfoot>
+                          <tr className="bg-cyan-50 border-t border-cyan-100">
+                            <td
+                              colSpan={6}
+                              className="px-4 py-3 text-right font-semibold text-cyan-700"
+                            >
+                              Balkonfenster Abzug Gesamt:
+                            </td>
+                            <td className="px-4 py-3 text-right font-bold text-cyan-700">
+                              -
+                              {getWindowDeduction(currentPage, "balkon").toFixed(2)}{" "}
+                              m²
+                            </td>
+                            <td></td>
+                          </tr>
+                        </tfoot>
+                      )}
+                    </table>
+                  </div>
+                </div>
+
+                <div className="mt-2 p-3 bg-cyan-50 rounded-xl border border-cyan-100">
+                  <p className="text-xs text-cyan-700">
+                    <strong>Hinweis:</strong> Fläche pro Stück = Breite × Höhe −
+                    Breite 2 × Höhe 2. Balkonfenster ≤ 2,5 m² (pro Stück) werden
+                    nicht abgezogen, da keine zusätzliche Isolierung nötig ist.
+                    Balkonfenster &gt; 2,5 m² werden von der Wandfläche abgezogen.
+                  </p>
+                </div>
+              </section>
+
+              {/* Leibungen Section */}
+              {LEIBUNG_TYPES.map((lt, i) => (
+              <section key={lt.type}>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
+                    <svg
+                      className="w-5 h-5 text-emerald-500"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -878,30 +1088,12 @@ export default function ProjectPage() {
                         d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4"
                       />
                     </svg>
-                    Extras
+                    {lt.title}
                   </h3>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1">
+                    <ImageImport kind="extras" extraType={lt.type} pageId={activePage} onDone={fetchProject} />
                     <button
-                      onClick={() => addExtra("standard")}
-                      className="flex items-center gap-1 px-3 py-1.5 text-sm text-violet-600 hover:bg-violet-50 rounded-lg transition cursor-pointer"
-                    >
-                      <svg
-                        className="w-4 h-4"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={2}
-                          d="M12 4v16m8-8H4"
-                        />
-                      </svg>
-                      Eintrag
-                    </button>
-                    <button
-                      onClick={() => addExtra("leibung")}
+                      onClick={() => addExtra(lt.type)}
                       className="flex items-center gap-1 px-3 py-1.5 text-sm text-emerald-600 hover:bg-emerald-50 rounded-lg transition cursor-pointer"
                     >
                       <svg
@@ -917,7 +1109,7 @@ export default function ProjectPage() {
                           d="M12 4v16m8-8H4"
                         />
                       </svg>
-                      Leibung
+                      Leibung hinzufügen
                     </button>
                   </div>
                 </div>
@@ -943,31 +1135,26 @@ export default function ProjectPage() {
                             Anzahl
                           </th>
                           <th className="text-right px-4 py-3 font-medium text-gray-500 min-w-[120px]">
-                            Formel / m²
+                            lfm
                           </th>
                           <th className="px-4 py-3 w-10"></th>
                         </tr>
                       </thead>
                       <tbody>
-                        {currentPage.extras.map((extra) => (
+                        {extrasOf(currentPage, lt.type).map((extra) => (
                           <tr
                             key={extra.id}
-                            className={`border-b border-gray-100 hover:bg-gray-50 ${
-                              extra.type === "leibung" ? "bg-emerald-50/40" : ""
-                            }`}
+                            className="border-b border-gray-100 hover:bg-gray-50"
                           >
                             <td className="px-4 py-2">
                               <div className="flex items-center gap-1">
-                                {extra.type === "leibung" && (
-                                  <span className="text-[10px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-medium whitespace-nowrap">L</span>
-                                )}
                                 <input
                                   type="text"
                                   defaultValue={extra.name}
                                   onBlur={(e) =>
                                     updateExtra(extra.id, "name", e.target.value)
                                   }
-                                  className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-violet-400 focus:ring-1 focus:ring-violet-200 outline-none transition"
+                                  className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-emerald-400 focus:ring-1 focus:ring-emerald-200 outline-none transition"
                                 />
                               </div>
                             </td>
@@ -981,7 +1168,7 @@ export default function ProjectPage() {
                                   updateExtra(extra.id, "width", e.target.value)
                                 }
                                 placeholder="—"
-                                className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-violet-400 focus:ring-1 focus:ring-violet-200 outline-none transition"
+                                className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-emerald-400 focus:ring-1 focus:ring-emerald-200 outline-none transition"
                               />
                             </td>
                             <td className="px-4 py-2">
@@ -994,7 +1181,7 @@ export default function ProjectPage() {
                                   updateExtra(extra.id, "height", e.target.value)
                                 }
                                 placeholder="—"
-                                className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-violet-400 focus:ring-1 focus:ring-violet-200 outline-none transition"
+                                className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-emerald-400 focus:ring-1 focus:ring-emerald-200 outline-none transition"
                               />
                             </td>
                             <td className="px-4 py-2">
@@ -1006,8 +1193,8 @@ export default function ProjectPage() {
                                 onBlur={(e) =>
                                   updateExtra(extra.id, "height2", e.target.value)
                                 }
-                                placeholder={extra.type === "leibung" ? "= Höhe" : "—"}
-                                className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-violet-400 focus:ring-1 focus:ring-violet-200 outline-none transition"
+                                placeholder="= Höhe"
+                                className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-emerald-400 focus:ring-1 focus:ring-emerald-200 outline-none transition"
                               />
                             </td>
                             <td className="px-4 py-2">
@@ -1018,14 +1205,14 @@ export default function ProjectPage() {
                                 onBlur={(e) =>
                                   updateExtra(extra.id, "count", e.target.value)
                                 }
-                                className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-violet-400 focus:ring-1 focus:ring-violet-200 outline-none transition"
+                                className="w-full px-2 py-1.5 rounded-lg border border-transparent hover:border-gray-200 focus:border-emerald-400 focus:ring-1 focus:ring-emerald-200 outline-none transition"
                               />
                             </td>
                             <td className="px-4 py-2 text-right">
                               <span className="font-medium text-gray-900">
                                 {calcExtraArea(extra) > 0 ? calcExtraArea(extra).toFixed(2) : "—"}
                               </span>
-                              {extra.type === "leibung" && calcExtraArea(extra) > 0 && (
+                              {calcExtraArea(extra) > 0 && (
                                 <span className="block text-[10px] text-gray-400">(H+B+H2)×Anz</span>
                               )}
                             </td>
@@ -1051,29 +1238,48 @@ export default function ProjectPage() {
                             </td>
                           </tr>
                         ))}
-                        {currentPage.extras.length === 0 && (
+                        {extrasOf(currentPage, lt.type).length === 0 && (
                           <tr>
                             <td
                               colSpan={7}
                               className="px-4 py-8 text-center text-gray-400"
                             >
-                              Noch keine Extras hinzugefügt
+                              Noch keine Leibungen hinzugefügt
                             </td>
                           </tr>
                         )}
                       </tbody>
+                      {extrasOf(currentPage, lt.type).length > 0 && (
+                        <tfoot>
+                          <tr className="bg-emerald-50 border-t border-emerald-100">
+                            <td
+                              colSpan={5}
+                              className="px-4 py-3 text-right font-semibold text-emerald-700"
+                            >
+                              Leibungen Gesamt:
+                            </td>
+                            <td className="px-4 py-3 text-right font-bold text-emerald-700">
+                              {getTotalLeibung(currentPage, lt.type).toFixed(2)} lfm
+                            </td>
+                            <td></td>
+                          </tr>
+                        </tfoot>
+                      )}
                     </table>
                   </div>
                 </div>
 
-                <div className="mt-2 p-3 bg-violet-50 rounded-xl border border-violet-100">
-                  <p className="text-xs text-violet-700">
-                    <strong>Info:</strong> Extras dienen nur zur Information und
-                    fließen nicht in die Flächenberechnung ein.
-                    <strong> Leibung</strong>-Einträge rechnen (Höhe + Breite + Höhe 2) × Anzahl. Wenn Höhe 2 leer ist, wird Höhe verwendet.
+                {i === LEIBUNG_TYPES.length - 1 && (
+                <div className="mt-2 p-3 bg-emerald-50 rounded-xl border border-emerald-100">
+                  <p className="text-xs text-emerald-700">
+                    <strong>Info:</strong> Leibungen werden in laufenden Metern
+                    berechnet: (Höhe + Breite + Höhe 2) × Anzahl. Wenn Höhe 2 leer
+                    ist, wird Höhe verwendet. Sie fließen nicht in die m²-Fläche ein.
                   </p>
                 </div>
+                )}
               </section>
+              ))}
 
               {/* Page Summary */}
               <section className="bg-white rounded-2xl border border-gray-200 p-4 sm:p-6">
@@ -1096,6 +1302,14 @@ export default function ProjectPage() {
                           {getTotalWindowDeduction(currentPage).toFixed(2)} m²
                         </strong>
                       </span>
+                      {LEIBUNG_TYPES.map((lt) => (
+                        <span key={lt.type} className="text-gray-600">
+                          {lt.short}:{" "}
+                          <strong className="text-emerald-600">
+                            {getTotalLeibung(currentPage, lt.type).toFixed(2)} lfm
+                          </strong>
+                        </span>
+                      ))}
                     </div>
                   </div>
                   <div className="bg-blue-50 px-5 py-3 rounded-xl text-right">
@@ -1127,6 +1341,11 @@ export default function ProjectPage() {
                     <p className="text-3xl sm:text-4xl font-bold">
                       {getProjectTotal().toFixed(2)} m²
                     </p>
+                    {LEIBUNG_TYPES.map((lt) => (
+                      <p key={lt.type} className="text-blue-100 text-sm font-medium mt-1">
+                        {lt.short}: {getProjectLeibung(lt.type).toFixed(2)} lfm
+                      </p>
+                    ))}
                   </div>
                 </div>
               </section>
